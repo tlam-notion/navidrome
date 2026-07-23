@@ -153,32 +153,46 @@ FROM scratch AS binary
 COPY --from=build /out /
 
 ########################################################################################################################
-### Build Final Image
-FROM public.ecr.aws/docker/library/alpine:3.20 AS final
+### Stage runtime dependencies on the DHI -dev builder (has apk + shell)
+# The DHI runtime image ships no package manager or shell, so runtime deps are
+# apk-installed into a staging rootfs here and copied into the runtime stage.
+# - libwebp + symlinks: enables native WebP encoding via purego/dlopen
+FROM dhi.io/alpine-base:3.23-alpine3.23-dev AS runtime-deps
+RUN apk add --no-cache --initdb -p /rootfs \
+        --repositories-file /etc/apk/repositories \
+        --keys-dir /etc/apk/keys \
+        ffmpeg mpv sqlite libwebp libwebpdemux libwebpmux && \
+    for lib in libwebp libwebpdemux libwebpmux; do \
+        target=$(ls /rootfs/usr/lib/$lib.so.* 2>/dev/null | head -1) && \
+        [ -n "$target" ] && ln -sf "$(basename "$target")" /rootfs/usr/lib/$lib.so; \
+    done && \
+    touch /rootfs/.nddockerenv && \
+    mkdir -p /rootfs/data /rootfs/music && \
+    chown 65532:65532 /rootfs/data /rootfs/music
+
+########################################################################################################################
+### Build Final Image (DHI hardened runtime: no shell, no package manager, nonroot)
+FROM dhi.io/alpine-base:3.23-alpine3.23 AS final
 LABEL maintainer="deluan@navidrome.org"
 LABEL org.opencontainers.image.source="https://github.com/navidrome/navidrome"
 
-# Install runtime dependencies
-# - libwebp + symlinks: enables native WebP encoding via purego/dlopen
-RUN apk add -U --no-cache ffmpeg mpv sqlite libwebp libwebpdemux libwebpmux && \
-    for lib in libwebp libwebpdemux libwebpmux; do \
-        target=$(ls /usr/lib/$lib.so.* 2>/dev/null | head -1) && \
-        [ -n "$target" ] && ln -sf "$target" /usr/lib/$lib.so; \
-    done
+# Runtime dependencies (ffmpeg, mpv, sqlite, libwebp) staged on the -dev builder.
+COPY --from=runtime-deps /rootfs /
 
 # Copy navidrome binary (musl build for Docker, enables native libwebp)
-COPY --from=build-alpine /out/navidrome /app/
+COPY --from=build-alpine --chown=65532:65532 /out/navidrome /app/
 
 VOLUME ["/data", "/music"]
 ENV ND_MUSICFOLDER=/music
 ENV ND_DATAFOLDER=/data
 ENV ND_CONFIGFILE=/data/navidrome.toml
 ENV ND_PORT=4533
-RUN touch /.nddockerenv
 
 EXPOSE ${ND_PORT}
 WORKDIR /app
 ENV PATH="/app:${PATH}"
 
+# DHI runtime runs as nonroot (UID 65532) by default; set it explicitly.
+USER 65532:65532
 ENTRYPOINT ["/app/navidrome"]
 
